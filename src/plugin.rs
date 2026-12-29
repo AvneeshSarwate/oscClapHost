@@ -24,9 +24,7 @@ pub struct ParamInfo {
     pub min_value: f64,
     pub max_value: f64,
     pub default_value: f64,
-    pub is_modulatable: bool,
     pub is_modulatable_per_note_id: bool,
-    pub is_automatable: bool,
     pub is_stepped: bool,
 }
 
@@ -138,11 +136,9 @@ pub fn enumerate_params<H: HostHandlers>(
                 min_value: info.min_value,
                 max_value: info.max_value,
                 default_value: info.default_value,
-                is_modulatable: info.flags.contains(ParamInfoFlags::IS_MODULATABLE),
                 is_modulatable_per_note_id: info
                     .flags
                     .contains(ParamInfoFlags::IS_MODULATABLE_PER_NOTE_ID),
-                is_automatable: info.flags.contains(ParamInfoFlags::IS_AUTOMATABLE),
                 is_stepped: info.flags.contains(ParamInfoFlags::IS_STEPPED),
             });
         }

@@ -1,171 +1,156 @@
 mod args;
+mod control;
 mod device;
 mod engine;
+mod net;
+mod node;
 mod osc;
 mod plugin;
+mod pool;
+mod render;
+mod spec;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use clack_host::prelude::*;
 use clap::Parser;
 use cpal::traits::DeviceTrait;
-use std::collections::HashSet;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use args::Args;
+use control::Control;
 use device::{get_cpal_host, get_device_config, print_devices, select_device};
-use engine::{AudioEngine, MainThreadMessage, OscClapHost, OscClapHostMainThread, OscClapHostShared};
-use osc::{create_command_queue, start_osc_receiver};
-use plugin::{dump_patch_state, enumerate_params, load_bundle, print_osc_api, print_plugins, select_plugin_id};
-
-use clack_host::prelude::*;
-use crossbeam_channel::unbounded;
+use node::{host_info, GraphHost};
+use pool::Pool;
+use plugin::{enumerate_params, load_bundle, print_osc_api, print_plugins, select_plugin_id};
+use spec::{GraphSpec, Library, MasterSpec, NodeSpec, TrackSpec};
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-
     let args = Args::parse();
 
-    let cpal_host = get_cpal_host();
-
     if args.list_devices {
-        return print_devices(&cpal_host);
+        return print_devices(&get_cpal_host());
+    }
+    let default_library = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/out/library.json");
+    let library = match &args.library {
+        Some(path) => Library::from_file(path)?,
+        None if default_library.exists() => Library::from_file(&default_library)?,
+        None => Library::default(),
+    };
+
+    let mut graph = GraphSpec { tempo: 120.0, ..Default::default() };
+    if let Some(path) = &args.plugin_path {
+        let bundle = load_bundle(path)?;
+        if args.list_plugins {
+            return print_plugins(&bundle);
+        }
+        let id = select_plugin_id(&bundle, args.plugin_id.as_deref(), args.plugin_index)?;
+        if args.print_osc {
+            return print_api(&bundle, &id);
+        }
+        let instrument = NodeSpec {
+            plugin: path.to_string_lossy().into_owned(),
+            plugin_id: Some(id.to_string_lossy().into_owned()),
+            params: BTreeMap::new(),
+            state: None,
+            data: None,
+            options: BTreeMap::new(),
+            // As this host always was with one plugin.
+            transport: false,
+        };
+        graph.tracks.push(TrackSpec { id: "main".into(), instrument, fx: Vec::new(), gain: 1.0 });
+        graph.master = MasterSpec::default();
+    } else if let Some(path) = &args.graph {
+        graph = GraphSpec::from_file(path)?;
+    } else if args.ws_port.is_none() && args.score.is_none() {
+        bail!("Plugin path is required (or --graph, or --ws-port to start empty)");
     }
 
-    let plugin_path = args
-        .plugin_path
-        .as_ref()
-        .context("Plugin path is required")?;
-
-    let bundle = load_bundle(plugin_path)?;
-
-    if args.list_plugins {
-        return print_plugins(&bundle);
-    }
-
-    let plugin_id = select_plugin_id(
-        &bundle,
-        args.plugin_id.as_deref(),
-        args.plugin_index,
-    )?;
-
-    log::info!("Loading plugin: {:?}", plugin_id);
-
-    let host_info = HostInfo::new(
-        "OSC CLAP Host",
-        "OSC CLAP Host",
-        "https://github.com/example/osc-clap-host",
-        "0.1.0",
-    )?;
-
-    let (sender, _receiver) = unbounded();
-
-    let mut instance = PluginInstance::<OscClapHost>::new(
-        |_| OscClapHostShared::new(sender.clone()),
-        |shared| OscClapHostMainThread::new(shared),
-        &bundle,
-        &plugin_id,
-        &host_info,
-    )?;
-
-    let params = enumerate_params(&mut instance);
-
-    if args.print_osc {
-        print_osc_api(&params);
+    let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2)).min(16)).max(1);
+    if let Some(path) = &args.render {
+        let sample_rate = args.sample_rate.unwrap_or(48000);
+        let (mut control, renderer) = Control::new(library, sample_rate as f64, args.verbose, Pool::new(threads - 1, None));
+        check(control.set_graph(graph))?;
+        let mut renderer = engine::render_file(path, args.score.as_deref(), args.seconds, sample_rate, &mut control, renderer)?;
+        control.close();
+        while !control.is_closed() {
+            renderer.render(&mut [0.0; 128], &mut [0.0; 128]);
+            control.tidy();
+        }
         return Ok(());
     }
 
-    let per_note_mod_params: HashSet<u32> = params
-        .iter()
-        .filter(|p| p.is_modulatable_per_note_id)
-        .map(|p| p.id)
-        .collect();
-
+    let cpal_host = get_cpal_host();
     let device = select_device(&cpal_host, args.device)?;
     log::info!("Using audio device: {}", device.name().unwrap_or_default());
+    let buffer_size = args.buffer_size.or(args.plugin_path.is_none().then_some(128));
+    let audio = get_device_config(&device, args.sample_rate, args.channels, buffer_size)?;
+    log::info!("Audio config: {}Hz, {} channels, buffer size {}", audio.sample_rate, audio.channels, audio.buffer_size);
 
-    let audio_config = get_device_config(
-        &device,
-        args.sample_rate,
-        args.channels,
-        args.buffer_size,
-    )?;
+    let block = Duration::from_secs_f64(audio.buffer_size as f64 / audio.sample_rate as f64);
+    let (mut control, renderer) = Control::new(library, audio.sample_rate as f64, args.verbose, Pool::new(threads - 1, Some(block)));
+    let config = cpal::StreamConfig { channels: audio.channels, sample_rate: cpal::SampleRate(audio.sample_rate), buffer_size: cpal::BufferSize::Fixed(audio.buffer_size) };
+    let stream = engine::play(&device, &config, audio.sample_format, renderer, control.load.clone())?;
+    check(control.set_graph(graph))?;
 
-    log::info!(
-        "Audio config: {}Hz, {} channels, buffer size {}",
-        audio_config.sample_rate,
-        audio_config.channels,
-        audio_config.buffer_size
-    );
-
-    let plugin_audio_config = PluginAudioConfiguration {
-        sample_rate: audio_config.sample_rate as f64,
-        min_frames_count: 1,
-        max_frames_count: audio_config.buffer_size,
-    };
-
-    let stopped_processor = instance.activate(|_, _| (), plugin_audio_config)?;
-    let audio_processor = stopped_processor
-        .start_processing()
-        .map_err(|e| anyhow::anyhow!("Failed to start processing: {:?}", e))?;
-
-    let (command_producer, command_consumer) = create_command_queue(1024);
-
-    let _osc_handle = start_osc_receiver(args.osc_port, command_producer, per_note_mod_params, args.verbose)?;
-
-    let cpal_config = cpal::StreamConfig {
-        channels: audio_config.channels,
-        sample_rate: cpal::SampleRate(audio_config.sample_rate),
-        buffer_size: cpal::BufferSize::Fixed(audio_config.buffer_size),
-    };
-
-    let (_engine, main_receiver) = AudioEngine::new(
-        &device,
-        cpal_config,
-        audio_config.sample_format,
-        audio_processor,
-        command_consumer,
-        audio_config.channels as usize,
-        audio_config.buffer_size as usize * 2,
-        args.verbose,
-    )?;
-
-    log::info!(
-        "OSC CLAP Host running. Listening for OSC on 127.0.0.1:{}",
-        args.osc_port
-    );
+    net::start_udp(args.osc_port, control.router.clone())?;
+    if let Some(port) = args.ws_port {
+        net::start_websocket(port, args.allow_origin.clone(), control.router.clone(), control.to_main.clone())?;
+    }
+    log::info!("OSC CLAP Host running. Listening for OSC on 127.0.0.1:{}", args.osc_port);
     log::info!("Press Ctrl+C to stop.");
 
-    // Set up Ctrl+C handler
-    let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+    let (stop, stopped) = crossbeam_channel::bounded(1);
+    if args.exit_with_stdin {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            let _ = stop.try_send(());
+        });
+    }
     ctrlc::set_handler(move || {
-        let _ = shutdown_tx.send(());
-    }).expect("Error setting Ctrl+C handler");
+        let _ = stop.try_send(());
+    })
+    .context("Error setting Ctrl+C handler")?;
 
-    // Main loop: handle main thread callbacks or wait for shutdown
+    let mut metered = Instant::now();
     loop {
-        // Check for main thread messages (non-blocking with timeout)
-        match main_receiver.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok(message) => match message {
-                MainThreadMessage::RunOnMainThread => {
-                    instance.call_on_main_thread_callback();
-                }
-                MainThreadMessage::DumpPatchState => {
-                    match dump_patch_state(&mut instance, &params) {
-                        Ok(filename) => log::info!("Patch state saved to: {}", filename),
-                        Err(e) => log::error!("Failed to dump patch state: {}", e),
-                    }
-                }
-            },
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                // Check for shutdown signal
-                if shutdown_rx.try_recv().is_ok() {
-                    log::info!("Shutting down...");
-                    break;
-                }
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                break;
-            }
+        let wait = if control.has_watches() { 10 } else { 20 };
+        crossbeam_channel::select! {
+            recv(control.inbox) -> message => if let Ok(message) = message { control.handle(message) },
+            recv(stopped) -> _ => break,
+            default(Duration::from_millis(wait)) => {}
+        }
+        control.tidy();
+        if metered.elapsed() >= Duration::from_millis(33) {
+            metered = Instant::now();
+            control.send_meters();
         }
     }
 
+    log::info!("Shutting down...");
+    control.close();
+    let give_up = Instant::now() + Duration::from_secs(1);
+    while !control.is_closed() && Instant::now() < give_up {
+        std::thread::sleep(Duration::from_millis(5));
+        control.tidy();
+    }
+    drop(stream);
+    Ok(())
+}
+
+fn check(errors: Vec<String>) -> Result<()> {
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n"));
+    }
+    Ok(())
+}
+
+fn print_api(bundle: &PluginBundle, id: &std::ffi::CStr) -> Result<()> {
+    let (callbacks, _asked) = crossbeam_channel::unbounded();
+    let mut instance = PluginInstance::<GraphHost>::new(|_| node::HostShared::new(0, callbacks), |_| node::HostMain, bundle, id, &host_info())?;
+    print_osc_api(&enumerate_params(&mut instance));
     Ok(())
 }

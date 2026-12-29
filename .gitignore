@@ -1,1 +1,3 @@
 /target
+/plugins/out
+/plugins/.build

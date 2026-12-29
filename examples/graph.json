@@ -1,0 +1,19 @@
+{
+  "tempo": 112,
+  "tracks": [
+    {
+      "id": "kick",
+      "instrument": { "plugin": "lxr", "params": { "0": 0 } }
+    },
+    {
+      "id": "pad",
+      "gain": 0.7,
+      "instrument": { "plugin": "six-sines", "options": { "voices": 128 } },
+      "fx": [
+        { "id": "duck", "plugin": "fx/character-compressor", "params": { "external": 1 }, "sidechain": "kick" },
+        { "id": "echo", "plugin": "fx/dub-delay", "params": { "time": 402 } }
+      ]
+    }
+  ],
+  "master": { "gain": 0.9, "fx": [{ "id": "hall", "plugin": "fx/hall" }] }
+}

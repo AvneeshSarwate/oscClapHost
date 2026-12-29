@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait};
-use cpal::{Device, Host, SampleFormat, SupportedStreamConfig};
+use cpal::{Device, Host, SampleFormat};
 
 pub struct DeviceInfo {
     pub index: u32,
@@ -100,27 +100,4 @@ pub fn get_device_config(
         buffer_size,
         sample_format,
     })
-}
-
-pub fn find_supported_config(
-    device: &Device,
-    config: &AudioConfig,
-) -> Result<SupportedStreamConfig> {
-    let supported_configs: Vec<_> = device
-        .supported_output_configs()
-        .context("Failed to get supported configs")?
-        .collect();
-
-    for cfg in &supported_configs {
-        if cfg.channels() >= config.channels
-            && cfg.min_sample_rate().0 <= config.sample_rate
-            && cfg.max_sample_rate().0 >= config.sample_rate
-        {
-            return Ok(cfg.clone().with_sample_rate(cpal::SampleRate(config.sample_rate)));
-        }
-    }
-
-    device
-        .default_output_config()
-        .context("No suitable output config found")
 }

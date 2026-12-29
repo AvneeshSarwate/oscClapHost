@@ -9,7 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 clack-host = { git = "https://github.com/prokopyl/clack.git" }
-clack-extensions = { git = "https://github.com/prokopyl/clack.git", features = ["clack-host", "audio-ports", "note-ports", "params", "log"] }
+clack-extensions = { git = "https://github.com/prokopyl/clack.git", features = ["clack-host", "audio-ports", "note-ports", "params", "log", "state"] }
 cpal = "0.15"
 rosc = "0.10"
 clap = { version = "4", features = ["derive"] }
@@ -20,3 +20,8 @@ rtrb = "0.3"
 crossbeam-channel = "0.5"
 ctrlc = "3.4"
 chrono = "0.4"
+clap-sys = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+tungstenite = "0.24"
