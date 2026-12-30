@@ -179,7 +179,33 @@ fn make_realtime(block: Duration) {
         log::warn!("a track thread did not get realtime scheduling ({result})");
     }
 }
-#[cfg(not(target_os = "macos"))]
+/// The scheduling class Windows keeps for audio (MMCSS), for the calling thread, until it ends.
+#[cfg(windows)]
+pub fn make_realtime(_block: Duration) {
+    use std::ffi::c_void;
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    #[link(name = "avrt")]
+    extern "system" {
+        fn AvSetMmThreadCharacteristicsW(task: *const u16, index: *mut u32) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+    }
+    let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+    let mut index = 0;
+    // SAFETY: plain calls into the system about this thread; `task` ends with a zero and outlives the call.
+    unsafe {
+        if AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index).is_null() {
+            let error = std::io::Error::last_os_error();
+            // The next best, which needs no service.
+            let raised = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0;
+            log::warn!("an audio thread did not get Pro Audio scheduling ({error}); high priority instead: {raised}");
+        }
+    }
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 fn make_realtime(_block: Duration) {}
 
 #[cfg(test)]

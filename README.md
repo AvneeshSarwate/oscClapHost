@@ -87,6 +87,14 @@ its editor, with a `voices` option up to 1024) and every fx-kit effect as `fx/<n
 their names, and `circuit` for avTools' own Circuit Synth. Parameter ids are those of the browser engines. After changing
 an effect's source: `node plugins/build.mjs fx/<name>`, then restart the host.
 
+`browserSynthPorts` holds `fx-kit` (with its submodules) and the `browser-audio-worklet` branches of the forks
+`six-sines` (with submodules), `maquina` and `eurorack` (with `stmlib`).
+
+**On Windows** the host builds with MSVC as usual. The plugins are built with
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) (a `ucrt-x86_64` zip, unpacked to `~/llvm-mingw` or
+`$LLVM_MINGW`); also needed are Git for Windows, Python, and CMake and Ninja, which are taken from Visual Studio's Build
+Tools if not on the path. Clone the sources with `-c core.autocrlf=false -c core.longpaths=true`.
+
 ## OSC API
 
 A target's address goes before those below: `/track/<id>`, `/track/<id>/fx/<id>`, `/master` or `/master/fx/<id>`. With

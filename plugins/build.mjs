@@ -8,21 +8,44 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { availableParallelism } from "node:os";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { availableParallelism, homedir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const ports = resolve(process.env.SYNTH_PORTS ?? resolve(here, "../../browserSynthPorts"));
+// Forward slashes, on Windows too: these also go through make and sh.
+const ports = resolve(process.env.SYNTH_PORTS ?? resolve(here, "../../browserSynthPorts")).replaceAll("\\", "/");
 const avTools = resolve(process.env.AVTOOLS ?? resolve(here, "../../avTools"));
 const out = `${here}/out`;
 const work = `${here}/.build`;
 const mac = process.platform === "darwin";
+const windows = process.platform === "win32";
 const args = process.argv.slice(2);
 if (args.includes("--clean")) rmSync(work, { recursive: true, force: true });
 const wanted = args.filter((a) => !a.startsWith("--"));
 
 // ---- compiling
+
+// On Windows: clang and make of llvm-mingw (~/llvm-mingw, or $LLVM_MINGW), Git's sh, and Visual Studio's CMake and
+// Ninja where there are no others. The CLAP interface is plain C, so a host built with MSVC loads the plugins.
+if (windows) {
+  const mingw = resolve(process.env.LLVM_MINGW ?? `${homedir()}/llvm-mingw`);
+  if (!existsSync(`${mingw}/bin/clang++.exe`)) {
+    console.error(`no llvm-mingw at ${mingw}: unpack a ucrt-x86_64 release of https://github.com/mstorsjo/llvm-mingw there, or set LLVM_MINGW`);
+    process.exit(1);
+  }
+  const programs = process.env["ProgramFiles(x86)"] ?? "C:/Program Files (x86)";
+  const vswhere = `${programs}/Microsoft Visual Studio/Installer/vswhere.exe`;
+  const studio = existsSync(vswhere) ? execFileSync(vswhere, ["-latest", "-products", "*", "-property", "installationPath"], { encoding: "utf8" }).trim() : "";
+  const tools = studio ? ["CMake/bin", "Ninja"].map((d) => `${studio}/Common7/IDE/CommonExtensions/Microsoft/CMake/${d}`) : [];
+  const git = `${process.env.ProgramFiles ?? "C:/Program Files"}/Git/usr/bin`;
+  // Maquina's makefile calls python3, which python.org's installer does not provide.
+  const shims = `${work}/bin`;
+  mkdirSync(shims, { recursive: true });
+  writeFileSync(`${shims}/python3`, '#!/bin/sh\nexec python "$@"\n');
+  process.env.PATH = [shims, `${mingw}/bin`, process.env.PATH, ...tools, git].join(delimiter);
+}
+const make = windows ? "mingw32-make" : "make";
 
 const JOBS = Math.min(6, Math.max(1, availableParallelism() - 2));
 let running = 0;
@@ -42,13 +65,13 @@ async function run(command, options = {}) {
 /** Some Command Line Tools installs only ship libc++ inside the SDK. */
 const sdk = mac ? ["-isystem", `${execFileSync("xcrun", ["--sdk", "macosx", "--show-sdk-path"], { encoding: "utf8" }).trim()}/usr/include/c++/v1`] : [];
 const clapInclude = `-I${ports}/six-sines/libs/clap-libs/clap/include`;
-const base = ["-O3", "-DNDEBUG", "-fPIC", "-fvisibility=hidden"];
+const base = ["-O3", "-DNDEBUG", "-fPIC", "-fvisibility=hidden", ...(windows ? ["-D_USE_MATH_DEFINES"] : [])];
 const cxx = (std, ...flags) => ["clang++", `-std=${std}`, ...base, ...sdk, ...flags];
 
 const fresh = (target, line) => {
   if (!existsSync(target) || !existsSync(`${target}.cmd`) || !existsSync(`${target}.d`) || readFileSync(`${target}.cmd`, "utf8") !== line) return false;
   const built = statSync(target).mtimeMs;
-  const inputs = readFileSync(`${target}.d`, "utf8").replace(/\\\n/g, " ").replace(/^[^:]*:/, "").trim().split(/(?<!\\)\s+/).map((p) => p.replaceAll("\\ ", " "));
+  const inputs = readFileSync(`${target}.d`, "utf8").replace(/\\\r?\n/g, " ").replace(/^.*?:(?=\s)/, "").trim().split(/(?<!\\)\s+/).map((p) => p.replaceAll("\\ ", " "));
   return inputs.every((path) => existsSync(path) && statSync(path).mtimeMs <= built);
 };
 async function compile(dir, source, command) {
@@ -67,7 +90,7 @@ async function bundle(name, id, objects, libs = []) {
   rmSync(path, { recursive: true, force: true });
   const binary = mac ? `${path}/Contents/MacOS/${name}` : path;
   mkdirSync(dirname(binary), { recursive: true });
-  await run(["clang++", mac ? "-bundle" : "-shared", ...(mac ? ["-Wl,-dead_strip"] : ["-Wl,-Bsymbolic"]), ...objects, ...libs, "-o", binary]);
+  await run(["clang++", mac ? "-bundle" : "-shared", ...(mac ? ["-Wl,-dead_strip"] : windows ? ["-static"] : ["-Wl,-Bsymbolic"]), ...objects, ...libs, "-o", binary]);
   if (mac) {
     writeFileSync(`${path}/Contents/Info.plist`, `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -98,7 +121,7 @@ async function plaits() {
   const dsp = readdirSync(`${root}/plaits/dsp`, { recursive: true }).filter((f) => f.endsWith(".cc")).map((f) => `plaits/dsp/${f}`);
   const sources = [...dsp, "plaits/resources.cc", "stmlib/dsp/units.cc", "stmlib/utils/random.cc", ...["params", "synth", "facade"].map((f) => `plaits/browser/src/${f}.cc`)];
   const objects = await Promise.all([
-    ...sources.map((s) => compile(dir, `${root}/${s}`, cxx("c++14", "-w", "-DTEST", "-DPLAITS_PORTABLE", `-I${root}`))),
+    ...sources.map((s) => compile(dir, `${root}/${s}`, cxx("c++14", "-w", "-DTEST", "-DPLAITS_PORTABLE", "-include", "cstdio", `-I${root}`))),
     compile(dir, `${here}/src/plaits.cpp`, cxx("c++20", `-I${root}`)),
     shell(dir),
   ]);
@@ -108,8 +131,8 @@ async function plaits() {
 async function lxr() {
   const [dir, root] = [workDir("lxr"), `${ports}/maquina`];
   // The engine's C sources, through Maquina's own makefile.
-  await run(["make", "-s", "-C", `${root}/drum02/engine`]);
-  const includes = (await run(["sh", "-c", `printf 'include %s/drum02/engine/engine.mk\\nprint: ; @echo $(ENGINE_INCLUDES)\\n' "$1" | make -s --no-print-directory -f - MAQUINA_ROOT="$1" print`, "sh", root])).trim().split(/\s+/);
+  await run([make, "-s", `-j${JOBS}`, "-C", `${root}/drum02/engine`, ...(windows ? ["CC=clang", "AR=llvm-ar", "SHELL=sh"] : [])]);
+  const includes = (await run(["sh", "-c", `printf 'include %s/drum02/engine/engine.mk\\nprint: ; @echo $(ENGINE_INCLUDES)\\n' "$1" | ${make} -s --no-print-directory -f - MAQUINA_ROOT="$1" print`, "sh", root])).trim().split(/\s+/);
   const flags = [`-I${root}/common`, `-I${root}/drum02/engine`, `-I${root}/drum02/browser/src`, ...includes];
   const objects = await Promise.all([
     ...[`${root}/drum02/engine/EngineHost.cpp`, `${root}/drum02/browser/src/lxr_api.cpp`].map((s) => compile(dir, s, cxx("gnu++17", "-w", ...flags))),
@@ -125,7 +148,8 @@ async function sixSines() {
   const build = `${root}/target/push2-native`;
   if (!existsSync(`${build}/CMakeCache.txt`)) {
     const libcxx = mac ? [`-DCMAKE_CXX_FLAGS=${sdk.join(" ")}`, `-DCMAKE_OBJCXX_FLAGS=${sdk.join(" ")}`] : [];
-    await run(["cmake", "-S", root, "-B", build, "-DCMAKE_BUILD_TYPE=Release", "-DCOPY_AFTER_BUILD=OFF", "-DBUILD_SINGLE_ONLY=ON", "-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON", ...libcxx]);
+    await run(["cmake", "-S", root, "-B", build, "-DCMAKE_BUILD_TYPE=Release", "-DCOPY_AFTER_BUILD=OFF", "-DBUILD_SINGLE_ONLY=ON", "-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON", ...libcxx,
+      ...(windows ? ["-G", "Ninja", "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++", "-DCMAKE_RC_COMPILER=llvm-windres"] : [])]);
   }
   await run(["cmake", "--build", build, "--target", "six-sines-headless", "--parallel", String(JOBS)]);
   const [adapter, clapShell] = await Promise.all([compile(dir, `${here}/src/six_sines.cpp`, cxx("c++20", clapInclude, `-I${root}/src`)), shell(dir)]);
@@ -133,7 +157,7 @@ async function sixSines() {
   const libs = ["libsix-sines-headless.a", "libsix-sines-core.a", "libsix-sines-patches.a", `${infra}/libsst-plugininfra.a`, `${infra}/libversion_information.a`,
     ...["tinyxml/libtinyxml", "filesystem/libfilesystem", "miniz/libminiz", "strnatcmp/libstrnatcmp"].map((l) => `${infra}/libs/${l}.a`),
     "libs/libsamplerate/src/libsamplerate.a", "libs/libmts-esp-client.a", "libs/fmt/libfmt.a", "libs/pffft/libpffft.a"].map((l) => `${build}/${l}`).filter(existsSync);
-  return { "six-sines": { path: await bundle("six-sines", "org.avtools.six-sines", [adapter, clapShell], [...libs, ...(mac ? ["-framework", "Foundation"] : ["-ldl"])]), id: "org.avtools.six-sines" } };
+  return { "six-sines": { path: await bundle("six-sines", "org.avtools.six-sines", [adapter, clapShell], [...libs, ...(mac ? ["-framework", "Foundation"] : windows ? ["-lole32", "-lshell32", "-luuid"] : ["-ldl"])]), id: "org.avtools.six-sines" } };
 }
 
 async function effect(name) {
@@ -169,6 +193,7 @@ inline constexpr FxParam fxParams[] = {
 ${DEF.params.map((p) => `  {${JSON.stringify(p.name)}, ${p.min}, ${p.max}, ${p.def}, ${p.choices !== undefined || p.step !== undefined}},`).join("\n")}
 };
 `);
+  // Some use <algorithm> without including it, which newer libc++s do not forgive; some use SSE4.1.
   // In the browser an effect goes with its page, so it has no destructor: added where its type is known.
   const exporting = config.sources.findIndex((path) => /^\s*FX_EXPORT\(/m.test(readFileSync(from(path), "utf8")));
   const main = write("main.cpp", `#include ${JSON.stringify(from(config.sources[exporting]))}
@@ -178,12 +203,12 @@ extern "C" void fx_destroy(FxHost* h) {
   ::operator delete(h, std::align_val_t(alignof(FxHost)));
 }
 `);
-  const shared = [...base, "-fno-math-errno", "-w", `-I${dir}`, `-I${kit}/include`, `-I${source}`, ...(config.include ?? []).map((i) => `-I${from(i)}`),
+  const shared = [...base, ...(process.arch === "x64" ? ["-msse4.1"] : []), "-fno-math-errno", "-w", `-I${dir}`, `-I${kit}/include`, `-I${source}`, ...(config.include ?? []).map((i) => `-I${from(i)}`),
     ...(config.define ?? []).map((d) => `-D${d}`), ...(config.flags ?? [])];
   const objects = await Promise.all([
     ...config.sources.map((path, i) => path.endsWith(".c")
       ? compile(dir, from(path), ["clang", ...shared, `-std=${config.cStd ?? "gnu11"}`])
-      : compile(dir, i === exporting ? main : from(path), ["clang++", ...sdk, ...shared, `-std=${config.std ?? "gnu++20"}`, "-fno-exceptions", "-fno-rtti", ...(config.cxxflags ?? [])])),
+      : compile(dir, i === exporting ? main : from(path), ["clang++", ...sdk, ...shared, "-include", "algorithm", `-std=${config.std ?? "gnu++20"}`, "-fno-exceptions", "-fno-rtti", ...(config.cxxflags ?? [])])),
     compile(dir, `${here}/src/fx.cpp`, cxx("c++20", `-I${dir}`)),
     shell(dir),
   ]);

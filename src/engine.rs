@@ -28,7 +28,14 @@ fn build<S: SizedSample + FromSample<f32>>(device: &Device, config: &StreamConfi
     let rate = config.sample_rate.0 as f32;
     let channels = config.channels as usize;
     let (mut left, mut right) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+    #[cfg(windows)]
+    let mut raised = false;
     let run = move |data: &mut [S], _: &cpal::OutputCallbackInfo| {
+        // The same as its helpers have; elsewhere the system's audio API sees to it.
+        #[cfg(windows)]
+        if !std::mem::replace(&mut raised, true) {
+            crate::pool::make_realtime(std::time::Duration::from_secs_f32((data.len() / channels) as f32 / rate));
+        }
         flush_denormals();
         let began = Instant::now();
         let frames = data.len() / channels;
